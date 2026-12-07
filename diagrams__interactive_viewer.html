@@ -1,0 +1,478 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Interactive 3D Viewer (cinematic themes)</title>
+<!-- Self-contained: no external libraries. Added by Harpreet Singh. Upstream repo (c) Sebastian Raschka, Apache 2.0. -->
+<style>
+  :root { --bg:#0a0612; --fg:#f5e9ff; --accent:#ff2e97; --panel:#1a1126; }
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--fg);
+    font:14px/1.4 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+  #app { display:flex; flex-direction:column; height:100%; }
+  header { display:flex; flex-wrap:wrap; gap:8px 14px; align-items:center; padding:10px 14px; background:var(--panel); }
+  header h1 { font-size:15px; margin:0 8px 0 0; letter-spacing:.08em; text-transform:uppercase; color:var(--accent); }
+  label { display:flex; align-items:center; gap:6px; }
+  select, button { background:var(--bg); color:var(--fg); border:1px solid var(--accent); border-radius:6px; padding:5px 8px; font:inherit; }
+  button { cursor:pointer; }
+  button[aria-pressed="true"] { background:var(--accent); color:var(--bg); }
+  #stage { flex:1; position:relative; min-height:0; }
+  canvas { width:100%; height:100%; display:block; touch-action:none; cursor:grab; }
+  canvas:active { cursor:grabbing; }
+  header.collapsed > :not(h1) { display:none; }
+  header.collapsed { padding:6px 14px; }
+  #legend { position:absolute; right:10px; top:10px; max-height:60%; overflow:auto; font-size:12px; background:color-mix(in srgb, var(--bg) 80%, transparent); padding:6px 8px; border-radius:6px; display:none; }
+  #legend div { display:flex; align-items:center; gap:6px; white-space:nowrap; }
+  #legend i { width:10px; height:10px; border-radius:2px; display:inline-block; }
+  #hint { position:absolute; left:12px; bottom:10px; opacity:.6; font-size:12px; pointer-events:none; }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <h1 id="menu" role="button" tabindex="0" style="cursor:pointer">3D Viewer <span id="caret">▾</span></h1>
+    <label>Shape <select id="shape"></select></label>
+    <label>Theme <select id="theme"></select></label>
+    <button id="spin" aria-pressed="true">Auto-rotate</button>
+    <label>Speed <input id="speed" type="range" min="0.2" max="4" step="0.1" value="1" style="width:80px"></label>
+    <button id="mesh" aria-pressed="true">Mesh edges</button>
+    <button id="axes" aria-pressed="true">Axes</button>
+    <button id="full">Fullscreen</button>
+    <button id="reset">Reset view</button>
+    <button id="png">Save PNG</button>
+    <button id="flowtxt">Your flow</button>
+    <label>Your CSV <input id="csv" type="file" accept=".csv,.txt" style="max-width:150px"></label>
+  </header>
+  <div id="stage"><canvas id="c" aria-label="Rotatable 3D shape"></canvas>
+    <div id="legend" aria-label="Legend"></div>
+    <div id="hint">Drag to rotate · pinch/scroll to zoom · keys: space spin, N/P shape, T theme, A axes, F fullscreen</div></div>
+</div>
+<script>
+"use strict";
+const THEMES = {
+  "Neon Noir":      {bg:"#0a0612", fg:"#f5e9ff", accent:"#ff2e97", stops:["#3a0ca3","#7209b7","#f72585","#4cc9f0"]},
+  "Green Terminal": {bg:"#010a03", fg:"#b8ffcb", accent:"#00ff66", stops:["#023d12","#08a63a","#00ff66","#d9ffe6"]},
+  "Grid Runner":    {bg:"#02070f", fg:"#d6f6ff", accent:"#00e5ff", stops:["#07335c","#0b7bbf","#00e5ff","#ffffff"]},
+  "Desert Dune":    {bg:"#1a0f08", fg:"#ffe9c7", accent:"#ff9d2e", stops:["#5a2e12","#b5651d","#f2a65a","#ffe9c7"]},
+  "Deep Space":     {bg:"#03040d", fg:"#e8ecff", accent:"#ffb347", stops:["#14206b","#3d5afe","#ffb347","#fff4d6"]},
+  "Cyberpunk Rain": {bg:"#06141a", fg:"#e0fbff", accent:"#ff7a00", stops:["#0b5563","#18a5b5","#ff7a00","#ffe0b3"]},
+  "Wasteland":      {bg:"#120a06", fg:"#ffd9b0", accent:"#ff4500", stops:["#5c1a05","#c2410c","#ff4500","#ffd24a"]},
+  "Silver Screen":  {bg:"#0c0c0e", fg:"#ececec", accent:"#d4af37", stops:["#3a3a44","#8d8d99","#d4af37","#ffffff"]}
+};
+const hex = h => [1,3,5].map(i => parseInt(h.slice(i, i+2), 16));
+function cmap(stops, t) {
+  t = Math.min(1, Math.max(0, t));
+  const n = stops.length - 1, i = Math.min(n - 1, Math.floor(t * n)), f = t * n - i;
+  const a = hex(stops[i]), b = hex(stops[i+1]);
+  return a.map((v, k) => v + (b[k] - v) * f);
+}
+const norm = a => { const lo = Math.min(...a), hi = Math.max(...a); return a.map(v => (v - lo) / (hi - lo || 1)); };
+
+// ---- shape builders ----------------------------------------------------
+// grid shape: {kind:"grid", rows, cols, P:[[x,y,z]...] (row-major), c:[0..1], wrapU:boolean}
+function grid(rows, cols, f, color, wrapU) {
+  const P = [], c = [];
+  for (let i = 0; i < rows; i++) for (let j = 0; j < cols; j++) {
+    const u = i / (rows - 1), v = j / (cols - 1);
+    P.push(f(u, v)); c.push(color ? color(u, v) : P[P.length-1][2]);
+  }
+  return {kind:"grid", rows, cols, P, c: norm(c), wrapU: !!wrapU};
+}
+const TAU = Math.PI * 2;
+const SHAPES = {
+  "Ripple surface": () => grid(70, 70, (u,v) => { const x=(u-.5)*12, y=(v-.5)*12, r=Math.hypot(x,y)+1e-9; return [x,y,3*Math.sin(r)/r]; }),
+  "Saddle": () => grid(40, 40, (u,v) => { const x=(u-.5)*4, y=(v-.5)*4; return [x,y,x*x-y*y]; }),
+  "Gaussian mixture": () => grid(70, 70, (u,v) => { const x=(u-.5)*8, y=(v-.5)*8, g=(w,a,b,s)=>w*Math.exp(-((x-a)**2+(y-b)**2)/(2*s*s));
+      return [x,y,3*(g(1,-1.5,-1,.7)+g(.8,1.8,1.2,.9)+g(.6,0,2.2,.6)+g(.7,2,-1.8,.5))]; }),
+  "Wave interference": () => grid(80, 80, (u,v) => { const x=(u-.5)*12, y=(v-.5)*12, a=Math.hypot(x-2,y), b=Math.hypot(x+2,y);
+      return [x,y,4*(Math.sin(2*a)/(1+a)+Math.sin(2*b)/(1+b))]; }),
+  "Torus": () => grid(60, 30, (u,v) => { const a=u*TAU, b=v*TAU; return [(1+.4*Math.cos(b))*Math.cos(a),(1+.4*Math.cos(b))*Math.sin(a),.4*Math.sin(b)]; }, (u)=>0.5+0.5*Math.sin(3*u*TAU)),
+  "Mobius strip": () => grid(90, 12, (u,v) => { const a=u*TAU, w=(v-.5)*.8; return [(1+w*Math.cos(a/2))*Math.cos(a),(1+w*Math.cos(a/2))*Math.sin(a),w*Math.sin(a/2)]; }, (u)=>u),
+  "Klein bottle (fig-8)": () => grid(70, 30, (u,v) => { const a=u*TAU, b=v*TAU, w=2+Math.cos(a/2)*Math.sin(b)-Math.sin(a/2)*Math.sin(2*b);
+      return [w*Math.cos(a), w*Math.sin(a), Math.sin(a/2)*Math.sin(b)+Math.cos(a/2)*Math.sin(2*b)]; }, (u)=>u),
+  "Sphere": () => grid(48, 24, (u,v) => { const a=u*TAU, b=v*Math.PI; return [Math.cos(a)*Math.sin(b), Math.sin(a)*Math.sin(b), Math.cos(b)]; }, (u,v)=>0.5+0.5*Math.sin(4*u*TAU)*Math.sin(3*v*Math.PI)),
+  "Catenoid": () => grid(48, 22, (u,v) => { const a=u*TAU, w=(v-.5)*3.2; return [Math.cosh(w)*Math.cos(a), Math.cosh(w)*Math.sin(a), w]; }, (u,v)=>v),
+  "Seashell": () => grid(90, 26, (u,v) => { const a=u*6*Math.PI, b=v*TAU, e1=Math.exp(a/(6*Math.PI)), e2=Math.exp(a/(3*Math.PI));
+      return [2*(1-e1)*Math.cos(a)*Math.cos(b/2)**2, 2*(e1-1)*Math.sin(a)*Math.cos(b/2)**2, 1-e2-Math.sin(b)+e1*Math.sin(b)]; }, (u)=>u),
+  "Enneper": () => grid(40, 40, (u,v) => { const a=(u-.5)*2.8, b=(v-.5)*2.8; return [a-a**3/3+a*b*b, b-b**3/3+b*a*a, a*a-b*b]; }),
+  "Lorenz attractor": () => { const pts=[], c=[]; let x=1,y=1,z=1; const dt=.007;
+      for (let i=0;i<9000;i++){ const dx=10*(y-x), dy=x*(28-z)-y, dz=x*y-8/3*z; x+=dx*dt; y+=dy*dt; z+=dz*dt; pts.push([x,y,z-25]); c.push(i/9000); }
+      return {kind:"line", P:pts, c}; },
+  "Helix": () => { const pts=[], c=[]; for (let i=0;i<800;i++){ const a=i/800*8*TAU; pts.push([Math.cos(a),Math.sin(a),a/10]); c.push(i/800);} return {kind:"line", P:pts, c}; },
+  "Spiral galaxy": () => { const pts=[], c=[]; let s=7; const rnd=()=>{ s=(s*16807)%2147483647; return s/2147483647; };
+      for (let i=0;i<5000;i++){ const r=Math.pow(rnd(),.7)*3, arm=Math.floor(rnd()*3)*TAU/3, a=arm+r*1.4+(rnd()-.5)*.8; pts.push([r*Math.cos(a), r*Math.sin(a), (rnd()-.5)*.5*Math.exp(-r/2)]); c.push(1-r/3); }
+      return {kind:"points", P:pts, c}; }
+};
+
+// ---- chart-type builders (v11): polygon scenes for bars, pies, funnels ...
+function poly(build) {
+  const P = [], F = [], c = [];
+  const v = (x, y, z) => { P.push([x, y, z]); return P.length - 1; };
+  const f = (vs, col) => { F.push(vs); c.push(col); };
+  build(v, f); return {kind: "poly", P, F, c};
+}
+const box = (v, f, x, y, z, w, d, h, col) => {
+  const a = [v(x,y,z), v(x+w,y,z), v(x+w,y+d,z), v(x,y+d,z), v(x,y,z+h), v(x+w,y,z+h), v(x+w,y+d,z+h), v(x,y+d,z+h)];
+  [[0,1,2,3],[4,5,6,7],[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7]].forEach(q => f(q.map(i => a[i]), col));
+};
+const wedge = (v, f, a0, a1, r0, r1, z0, z1, col) => {
+  const n = Math.max(2, Math.ceil((a1 - a0) / 0.2)), p = (r, a, z) => v(r*Math.cos(a), r*Math.sin(a), z);
+  for (let k = 0; k < n; k++) {
+    const s = a0 + (a1-a0)*k/n, e = a0 + (a1-a0)*(k+1)/n;
+    f([p(r0,s,z1), p(r1,s,z1), p(r1,e,z1), p(r0,e,z1)], col);
+    f([p(r0,s,z0), p(r1,s,z0), p(r1,e,z0), p(r0,e,z0)], col);
+    f([p(r1,s,z0), p(r1,e,z0), p(r1,e,z1), p(r1,s,z1)], col);
+    if (r0 > 0) f([p(r0,s,z0), p(r0,e,z0), p(r0,e,z1), p(r0,s,z1)], col);
+  }
+  [a0, a1].forEach(a => f([p(r0,a,z0), p(r1,a,z0), p(r1,a,z1), p(r0,a,z1)], col));
+};
+const rng = (s => () => (s = (s * 16807) % 2147483647) / 2147483647)(7);
+const pieVals = [32, 24, 18, 14, 8, 4];
+const pie = r0 => () => poly((v, f) => { const t = pieVals.reduce((a, b) => a + b); let a = 0;
+  pieVals.forEach((x, k) => { const b = a + x / t * TAU; wedge(v, f, a, b, r0, 1, 0, .3 + .05*k, k / 5); a = b; }); });
+Object.assign(SHAPES, {
+  "Chart: 3D bar": () => poly((v, f) => { for (let i = 0; i < 7; i++) for (let j = 0; j < 7; j++) {
+    const h = 1.4 + Math.sin(i*.9) * Math.cos(j*.8) + .3*Math.sin(i+j); box(v, f, i, j, 0, .75, .75, h, h / 2.7); } }),
+  "Chart: stacked bar": () => poly((v, f) => { for (let i = 0; i < 5; i++) for (let j = 0; j < 4; j++) { let z = 0;
+    for (let k = 0; k < 3; k++) { const h = .3 + rng() * .9; box(v, f, i, j, z, .7, .7, h, k / 2); z += h; } } }),
+  "Chart: 3D histogram": () => poly((v, f) => { for (let i = 0; i < 12; i++) for (let j = 0; j < 12; j++) {
+    const x = (i-5.5)/3, y = (j-5.5)/3, h = 4*Math.exp(-(x*x+y*y)/1.4) + .05; box(v, f, i, j, 0, .85, .85, h, h / 4); } }),
+  "Chart: heatmap bars": () => poly((v, f) => { for (let i = 0; i < 10; i++) for (let j = 0; j < 10; j++) {
+    const h = Math.abs(Math.cos((i-j)*.5)) * (1 + .5*rng()); box(v, f, i, j, 0, .9, .9, h, h / 1.5); } }),
+  "Chart: pie": pie(0), "Chart: donut": pie(.5),
+  "Chart: polar area": () => poly((v, f) => { for (let k = 0; k < 12; k++) { const r = .35 + rng() * .65;
+    wedge(v, f, TAU*k/12, TAU*(k+.9)/12, 0, r, 0, .15, k / 11); } }),
+  "Chart: funnel": () => poly((v, f) => { const R = [1, .78, .55, .35, .18, .1], n = 40;
+    for (let k = 0; k < 5; k++) for (let i = 0; i < n; i++) { const a = TAU*i/n, b = TAU*(i+1)/n,
+      p = (r, t, z) => v(r*Math.cos(t), r*Math.sin(t), z);
+      f([p(R[k],a,-k), p(R[k],b,-k), p(R[k+1],b,-k-.9), p(R[k+1],a,-k-.9)], k / 4); } }),
+  "Chart: line series": () => poly((v, f) => { for (let k = 0; k < 6; k++) for (let i = 0; i < 60; i++) {
+    const z = t => Math.sin(t*.7 + k*.8) + .15*k*t/3, x0 = i/6, x1 = (i+1)/6;
+    f([v(x0,k-.25,z(x0)), v(x0,k+.25,z(x0)), v(x1,k+.25,z(x1)), v(x1,k-.25,z(x1))], k / 5); } }),
+  "Chart: area": () => poly((v, f) => { for (let k = 0; k < 5; k++) for (let i = 0; i < 40; i++) {
+    const z = t => 1.4 + .6*Math.sin(t*.8 + k), x0 = i/4, x1 = (i+1)/4;
+    f([v(x0,k,0), v(x1,k,0), v(x1,k,z(x1)), v(x0,k,z(x0))], k / 4); } }),
+  "Chart: candlestick": () => poly((v, f) => { for (let k = 0; k < 3; k++) { let p = 10;
+    for (let d = 0; d < 28; d++) { const o = p, c = p + (rng() - .5) * 1.6; p = c; const up = c >= o;
+      box(v, f, d, k*3, Math.min(o, c), .6, .6, Math.abs(c - o) + .05, up ? .85 : .1);
+      box(v, f, d + .27, k*3 + .27, Math.min(o, c) - .4, .06, .06, Math.abs(c - o) + .85, up ? .85 : .1); } } }),
+  "Chart: treemap": () => poly((v, f) => { const vals = [40, 25, 15, 10, 6, 4]; let x = 0, y = 0, w = 1, h = 1, horiz = true;
+    vals.forEach((val, k) => { const fr = val / vals.slice(k).reduce((a, b) => a + b);
+      if (horiz) { box(v, f, x, y, 0, w*fr*.96, h*.96, val/20, k/5); x += w*fr; w -= w*fr; }
+      else { box(v, f, x, y, 0, w*.96, h*fr*.96, val/20, k/5); y += h*fr; h -= h*fr; } horiz = !horiz; }); }),
+  "Chart: attention heads": () => poly((v, f) => { for (let hd = 0; hd < 4; hd++) for (let i = 0; i < 10; i++) {
+    const row = Array.from({length: i + 1}, () => rng() ** 3), s = row.reduce((a, b) => a + b);
+    row.forEach((w, j) => box(v, f, j, i, hd*1.8, .8, .8, w/s*1.6 + .02, w/s*2)); } }),
+  "Chart: scatter clusters": () => { const pts = [], c = [];
+    for (let k = 0; k < 3; k++) for (let i = 0; i < 400; i++) { const g = () => (rng()+rng()+rng()-1.5)*.6;
+      pts.push([[-1,1.2,0][k]+g(), [-1,1,1.5][k]+g(), [-1,.5,-1.2][k]+g()]); c.push(k/2); }
+    return {kind: "points", P: pts, c}; }
+});
+
+// repo library-usage pies (files importing each library; TensorFlow is the last, cyan slice)
+const usagePie = (vals, r0) => () => poly((v, f) => { const t = vals.reduce((a, b) => a + b); let a = 0;
+  vals.forEach((x, k) => { const b = a + x / t * TAU; wedge(v, f, a, b, r0, 1, 0, .3 + .04*k, k / (vals.length - 1)); a = b; }); });
+Object.assign(SHAPES, {
+  "Pie: library usage (torch, tiktoken, ... TensorFlow)": usagePie([162, 82, 37, 37, 28, 21, 16, 8], 0),
+  "Donut: library usage": usagePie([162, 82, 37, 37, 28, 21, 16, 8], .5),
+  "Pie: TensorFlow files by chapter": usagePie([3, 2, 1, 1, 1], 0)
+});
+
+// ---- more chart types (v18): radar, gauge, Sankey, violin, bubble, rose
+Object.assign(SHAPES, {
+  "Chart: radar layers": () => poly((v, f) => { const n = 7;
+    for (let k = 0; k < 4; k++) { const r = Array.from({length: n}, () => .4 + rng() * .6), z = .3 * k, c = v(0, 0, z);
+      const p = r.map((x, i) => v(x * Math.cos(TAU*i/n), x * Math.sin(TAU*i/n), z));
+      for (let i = 0; i < n; i++) f([c, p[i], p[(i+1) % n]], k / 3); } }),
+  "Chart: gauge (radial bars)": () => poly((v, f) => { [.9, .75, .6, .45, .3].forEach((val, k) => {
+    const r = 1 - .17*k; wedge(v, f, 0, 1.5*Math.PI*val, r - .13, r, 0, .12, k / 4);
+    wedge(v, f, 1.5*Math.PI*val, 1.5*Math.PI, r - .13, r, 0, .05, 0); }); }),
+  "Chart: Sankey flow": () => poly((v, f) => { const src = [0, 1, 2, 0, 1], dst = [1, 0, 2, 2, 1];
+    src.forEach((a, k) => { for (let i = 0; i < 30; i++) { const s0 = i/30, s1 = (i+1)/30, e = s => 3*s*s - 2*s*s*s,
+      y0 = a + (dst[k] - a) * e(s0), y1 = a + (dst[k] - a) * e(s1), z = .25 * k;
+      f([v(s0*4, y0, z), v(s1*4, y1, z), v(s1*4, y1 + .4, z), v(s0*4, y0 + .4, z)], k / 4);
+      f([v(s0*4, y0, z + .12), v(s1*4, y1, z + .12), v(s1*4, y1 + .4, z + .12), v(s0*4, y0 + .4, z + .12)], k / 4); } }); }),
+  "Chart: violin plots": () => poly((v, f) => { for (let g = 0; g < 5; g++) { const mu = g * .6, sd = .6 + .15 * g, n = 28, m = 18;
+    const w = j => .45 * Math.exp(-(((j / (n - 1)) * 6 - 3) ** 2) / 2), z = j => mu + ((j / (n - 1)) * 6 - 3) * sd;
+    for (let j = 0; j < n - 1; j++) for (let i = 0; i < m; i++) { const a = TAU*i/m, b = TAU*(i+1)/m;
+      f([v(g*1.4 + w(j)*Math.cos(a), w(j)*Math.sin(a), z(j)), v(g*1.4 + w(j)*Math.cos(b), w(j)*Math.sin(b), z(j)),
+         v(g*1.4 + w(j+1)*Math.cos(b), w(j+1)*Math.sin(b), z(j+1)), v(g*1.4 + w(j+1)*Math.cos(a), w(j+1)*Math.sin(a), z(j+1))], g / 4); } } }),
+  "Chart: rose surface": () => grid(120, 24, (u, v) => { const a = u * TAU, r = Math.cos(5 * a) * v; return [r * Math.cos(a), r * Math.sin(a), v * .8]; }, (u, v) => v),
+  "Chart: bubble (size = value)": () => { const pts = [], c = [], sz = [];
+    for (let i = 0; i < 45; i++) { pts.push([rng()*2 - 1, rng()*2 - 1, rng()*2 - 1]); const s = rng(); c.push(s); sz.push(2 + s * 9); }
+    return {kind: "points", P: pts, c, s: sz}; }
+});
+
+// ---- flow charts and graphs (v22): solid blocks + arrows, node/edge graphs
+const seg = (v, f, a, b, w, col) => {   // flat ribbon between two points (edge / arrow shaft)
+  const dx = b[0]-a[0], dy = b[1]-a[1], l = Math.hypot(dx, dy) || 1, nx = -dy/l*w, ny = dx/l*w;
+  f([v(a[0]+nx,a[1]+ny,a[2]), v(a[0]-nx,a[1]-ny,a[2]), v(b[0]-nx,b[1]-ny,b[2]), v(b[0]+nx,b[1]+ny,b[2])], col);
+  f([v(a[0],a[1],a[2]+w), v(a[0],a[1],a[2]-w), v(b[0],b[1],b[2]-w), v(b[0],b[1],b[2]+w)], col);
+  f([v(a[0]+w,a[1],a[2]), v(a[0]-w,a[1],a[2]), v(b[0]-w,b[1],b[2]), v(b[0]+w,b[1],b[2])], col);
+};
+const head = (v, f, a, b, col) => {      // arrow head: small pyramid-like fan at b pointing away from a
+  const d = [b[0]-a[0], b[1]-a[1], b[2]-a[2]], l = Math.hypot(...d) || 1, u = d.map(x => x / l), s = .2;
+  const t = [b[0]-u[0]*s*2, b[1]-u[1]*s*2, b[2]-u[2]*s*2], nx = -u[1]*s, ny = u[0]*s;
+  f([v(...b), v(t[0]+nx,t[1]+ny,t[2]), v(t[0]-nx,t[1]-ny,t[2])], col);
+  f([v(...b), v(t[0],t[1],t[2]+s), v(t[0],t[1],t[2]-s)], col);
+};
+const flow = (nodes, edges, names = []) => () => Object.assign(poly((v, f) => {
+  nodes.forEach(([x, y, z, col]) => box(v, f, x-.4, y-.25, z-.15, .8, .5, .3, col));
+  edges.filter(e => e[2]).forEach(([i, j]) => {   // loop-back edge: up, across, down (dashed look from gaps)
+    const a = nodes[i], b = nodes[j], top = Math.max(a[2], b[2]) + 1.6, A = [a[0], a[1], a[2] + .2], B = [b[0], b[1], b[2] + .2],
+      P1 = [a[0], a[1], top], P2 = [b[0], b[1], top];
+    seg(v, f, A, P1, .04, .6); seg(v, f, P1, P2, .04, .6); seg(v, f, P2, [B[0], B[1], B[2] + .3], .04, .6); head(v, f, P2, B, .6);
+  });
+  edges.filter(e => !e[2]).forEach(([i, j]) => { const a = nodes[i], b = nodes[j], u = [b[0]-a[0], b[1]-a[1], b[2]-a[2]], l = Math.hypot(...u),
+    s = [a[0]+u[0]/l*.5, a[1]+u[1]/l*.5, a[2]+u[2]/l*.5], e = [b[0]-u[0]/l*.5, b[1]-u[1]/l*.5, b[2]-u[2]/l*.5];
+    seg(v, f, s, e, .055, .95); head(v, f, s, e, .95); });
+}), {L: nodes.map((n, i) => ({p: [n[0], n[1], n[2] + .35], t: names[i] || ""}))});
+const netw = (nodes, edges, names = []) => () => Object.assign(poly((v, f) => {
+  edges.forEach(([i, j]) => seg(v, f, nodes[i], nodes[j], .02, .6));
+  nodes.forEach(([x, y, z, col]) => box(v, f, x-.1, y-.1, z-.1, .2, .2, .2, col));
+}), {L: names.length ? nodes.map((n, i) => ({p: [n[0], n[1], n[2] + .2], t: names[i] || ""})) : []});
+const ring = (n, r, z0 = 0, dz = 0) => Array.from({length: n}, (_, k) => [r*Math.cos(TAU*k/n), r*Math.sin(TAU*k/n), z0 + dz*k, k / Math.max(n-1, 1)]);
+Object.assign(SHAPES, {
+  "Flow: GPT forward pass": flow([[0,0,0,0],[1.5,.3,.1,.2],[3,.6,.2,.4],[4.5,.9,.3,.6],[6,.6,.2,.8],[7.5,.3,.1,1]], [[0,1],[1,2],[2,3],[3,4],[4,5]], ["Tokens","Embed","Pos enc","Blocks xN","LayerNorm","Softmax"]),
+  "Flow: transformer block": flow([[0,0,0,0],[0,.4,1.1,.2],[.5,0,2.2,.4],[0,.4,3.3,.6],[.5,0,4.4,.8],[0,.4,5.5,1]], [[0,1],[1,2],[2,3],[3,4],[4,5]], ["Input","LayerNorm 1","Attention","Add (skip)","FFN","Output"]),
+  "Flow: attention (Q,K,V)": flow([[0,0,0,0],[1.6,-1.1,.5,.2],[1.6,0,.5,.4],[1.6,1.1,.5,.6],[3.2,-.5,1,.8],[4.8,.2,1,1]], [[0,1],[0,2],[0,3],[1,4],[2,4],[4,5],[3,5]], ["X","Wq","Wk","Wv","QK^T softmax","Context"]),
+  "Flow: pretraining loop": flow([[0,0,0,0],[1.5,.3,.1,.15],[3,.6,.2,.3],[4.5,1.2,.5,.45],[6,.6,.2,.6],[4.5,-.2,-.1,.75],[3,-.5,-.2,.9]],
+    [[0,1],[1,2],[2,3],[3,4],[4,5],[5,6],[6,2,1]], ["Raw text","Tokenize","Batch","Forward","Loss","Backward","AdamW"]),
+  "Flow: BPE tokenizer": flow([[0,0,0,0],[1.5,.5,0,.2],[3,-.5,0,.4],[4.5,.5,0,.6],[6,-.5,0,.8],[7.5,0,0,1]],
+    [[0,1],[1,2],[2,3],[3,4],[4,5],[3,2,1]], ["Text","Bytes","Count pairs","Merge top","Vocab +1","Encode"]),
+  "Flow: KV-cache decoding": flow([[0,0,0,0],[1.5,0,0,.2],[3,0,-.6,.4],[3,1.4,.4,.6],[4.5,.7,.2,.8],[6,.7,.2,1]],
+    [[0,1],[1,2],[2,4],[3,4],[4,5]], ["Prompt","Prefill","KV cache","Next token","Attend","Sample"]),
+  "Flow: MoE routing": flow([[0,0,0,0],[1.5,0,0,.2],[3,-1.5,0,.4],[3,-.5,.3,.55],[3,.5,0,.7],[3,1.5,.3,.85],[4.5,0,0,1]],
+    [[0,1],[1,2],[1,3],[1,4],[1,5],[2,6],[3,6],[4,6],[5,6]], ["Token","Router","Expert 1","Expert 2","Expert 3","Expert 4","Weighted sum"]),
+  "Flow: reasoning RL loop": flow([[0,0,0,0],[1.5,.5,.2,.2],[3,1,.4,.4],[4.5,1,0,.6],[6,.5,-.2,.8],[7.5,0,-.4,1],[4.5,-.5,.6,.5]],
+    [[0,1],[1,2],[2,3],[3,4],[4,5],[5,6],[6,1,1]], ["Prompt","Sample N","Verifier","Reward","Advantage","Policy update","Loop back"]),
+  "Flow: fine-tuning branches": flow([[0,0,0,0],[1.7,-1,.3,.25],[1.7,1,-.3,.5],[3.4,0,0,.75],[5.1,0,0,1]], [[0,1],[0,2],[1,3],[2,3],[3,4]], ["Pretrained","Cls head","Instr. fmt","Train","Deploy"]),
+  "Graph: chapter dependencies": netw(ring(10, 1.6, -.6, .13), [[0,1],[1,2],[2,3],[3,4],[4,5],[4,6],[6,7],[5,8],[8,9],[0,5]], ["ch01","ch02","ch03","ch04","ch05","ch06","ch07","appA","appD","appE"]),
+  "Graph: causal attention": netw(ring(6, 1.4), [[1,0],[2,0],[2,1],[3,0],[3,1],[3,2],[4,1],[4,3],[5,0],[5,2],[5,4]], ["The","cat","sat","on","the","mat"]),
+  "Graph: model family tree": netw([[0,0,.9,0],[-.9,-.7,.2,.2],[-.3,-.9,.2,.2],[.3,-.9,.2,.2],[.9,-.7,.2,.2],[-.9,.9,-.5,.7],[0,1,-.5,.8],[.9,.9,-.5,.9]],
+    [[0,1],[0,2],[0,3],[0,4],[0,5],[0,6],[0,7]], ["GPT-2","124M","355M","774M","1558M","Llama","Qwen","Gemma"]),
+  "Graph: data pipeline DAG": netw([[-1.2,0,0,0],[-.7,.4,.3,.15],[-.2,-.4,-.3,.3],[.3,.4,.3,.45],[.7,-.2,0,.6],[1.2,.7,.5,.8],[1.2,0,0,.9],[1.2,-.7,-.5,1]],
+    [[0,1],[1,2],[2,3],[3,4],[4,5],[4,6],[4,7]], ["download","clean","dedupe","tokenize","shard","train","val","test"]),
+  "Graph: embedding k-NN": (() => { const r = (q => () => (q = (q * 16807) % 2147483647) / 2147483647)(11), C = [[-1.2,-1,-.8],[1.2,.9,.4],[0,1.5,-1],[-.2,-.3,1.3]], N = [], E = [];
+    C.forEach((c, k) => { for (let i = 0; i < 12; i++) N.push([c[0] + (r()-.5)*.8, c[1] + (r()-.5)*.8, c[2] + (r()-.5)*.8, k / 3]); });
+    N.forEach((a, i) => N.map((b, j) => [j, Math.hypot(a[0]-b[0], a[1]-b[1], a[2]-b[2])]).filter(x => x[0] !== i).sort((x, y) => x[1] - y[1]).slice(0, 2).forEach(x => E.push([i, x[0]])));
+    return netw(N, E); })(),
+  "Graph: layered network": netw(Array.from({length: 20}, (_, i) => { const l = Math.floor(i/4), k = i % 4; return [Math.cos(TAU*k/4), Math.sin(TAU*k/4), l*.9, l/4]; }),
+    Array.from({length: 48}, (_, i) => { const l = Math.floor(i/16), a = Math.floor(i%16/4), b = i % 4; return [l*4 + a, (l+1)*4 + b]; }), Array.from({length: 20}, (_, i) => i % 4 === 0 ? ["Input","Layer 1","Layer 2","Layer 3","Output"][i/4] : ""))
+});
+
+// ---- renderer ----------------------------------------------------------
+const canvas = document.getElementById("c"), ctx = canvas.getContext("2d");
+let theme = THEMES["Neon Noir"], shape = null, yaw = -0.8, pitch = 0.5, zoom = 1, spin = true, mesh = true, dirty = true;
+
+function fit(s) {            // center + scale to unit sphere
+  const P = s.P, m = [0,0,0];
+  P.forEach(p => { for (let k=0;k<3;k++) m[k] += p[k]; }); m.forEach((_,k) => m[k] /= P.length);
+  let r = 0; P.forEach(p => { r = Math.max(r, Math.hypot(p[0]-m[0], p[1]-m[1], p[2]-m[2])); });
+  s.Q = P.map(p => [(p[0]-m[0])/r, (p[1]-m[1])/r, (p[2]-m[2])/r]);
+  s.LQ = (s.L || []).map(l => ({t: l.t, q: [(l.p[0]-m[0])/r, (l.p[1]-m[1])/r, (l.p[2]-m[2])/r]}));
+  return s;
+}
+function resize() {
+  const d = window.devicePixelRatio || 1, r = canvas.getBoundingClientRect();
+  canvas.width = Math.max(1, r.width * d); canvas.height = Math.max(1, r.height * d); dirty = true;
+}
+function project(Q) {
+  const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
+  const S = Math.min(canvas.width, canvas.height) * 0.36 * zoom, cx = canvas.width / 2, cyy = canvas.height / 2;
+  return Q.map(([x,y,z]) => {
+    const x1 = x*cy - y*sy, y1 = x*sy + y*cy;          // yaw about z
+    const y2 = y1*cp - z*sp, z2 = y1*sp + z*cp;        // pitch about x
+    const k = 1 / (1 - 0.18 * y2);                      // mild perspective
+    return [cx + x1*S*k, cyy - z2*S*k, y2, x1, y1, z2];
+  });
+}
+function rgb(a, f) { return `rgb(${Math.min(255,a[0]*f)|0},${Math.min(255,a[1]*f)|0},${Math.min(255,a[2]*f)|0})`; }
+
+function draw() {
+  ctx.fillStyle = theme.bg; ctx.fillRect(0, 0, canvas.width, canvas.height);
+  if (!shape) return;
+  const V = project(shape.Q), st = theme.stops, d = window.devicePixelRatio || 1;
+  if (shape.kind === "poly") {
+    const faces = shape.F.map((F, n) => {
+      const A = V[F[0]], B = V[F[1]], C = V[F[F.length-1]];
+      const ux = B[3]-A[3], uy = B[4]-A[4], uz = B[5]-A[5], vx = C[3]-A[3], vy = C[4]-A[4], vz = C[5]-A[5];
+      const nx = uy*vz-uz*vy, ny = uz*vx-ux*vz, nz = ux*vy-uy*vx, nl = Math.hypot(nx,ny,nz) || 1;
+      return [F.reduce((a, i) => a + V[i][2], 0) / F.length, n, 0.4 + 0.6*Math.abs((nx*0.3 - ny*0.5 + nz*0.8)/nl)];
+    }).sort((p, q) => q[0] - p[0]);
+    ctx.lineJoin = "round"; ctx.lineWidth = 0.6 * d;
+    for (const [, n, sh] of faces) {
+      ctx.beginPath(); shape.F[n].forEach((i, k) => k ? ctx.lineTo(V[i][0], V[i][1]) : ctx.moveTo(V[i][0], V[i][1])); ctx.closePath();
+      const col = rgb(cmap(st, shape.c[n]), sh * 1.15); ctx.fillStyle = col; ctx.fill();
+      ctx.strokeStyle = mesh ? theme.bg : col; ctx.stroke();
+    }
+  } else if (shape.kind === "grid") {
+    const {rows, cols} = shape, quads = [];
+    for (let i = 0; i < rows - 1; i++) for (let j = 0; j < cols - 1; j++) {
+      const a = i*cols + j, b = a + 1, c = a + cols + 1, e = a + cols;
+      const depth = (V[a][2] + V[b][2] + V[c][2] + V[e][2]) / 4;
+      // face normal in view space (cross product) for simple two-sided shading
+      const ux = V[b][3]-V[a][3], uy = V[b][4]-V[a][4], uz = V[b][5]-V[a][5];
+      const vx = V[e][3]-V[a][3], vy = V[e][4]-V[a][4], vz = V[e][5]-V[a][5];
+      let nx = uy*vz-uz*vy, ny = uz*vx-ux*vz, nz = ux*vy-uy*vx; const nl = Math.hypot(nx,ny,nz) || 1;
+      const shade = 0.45 + 0.55 * Math.abs((nx*0.3 + ny*-0.5 + nz*0.8) / nl);
+      quads.push([depth, a, b, c, e, shade, (shape.c[a]+shape.c[b]+shape.c[c]+shape.c[e]) / 4]);
+    }
+    quads.sort((p, q) => q[0] - p[0]);                  // far to near
+    ctx.lineJoin = "round"; ctx.lineWidth = 0.6 * d;
+    for (const q of quads) {
+      ctx.beginPath();
+      ctx.moveTo(V[q[1]][0], V[q[1]][1]); ctx.lineTo(V[q[2]][0], V[q[2]][1]);
+      ctx.lineTo(V[q[3]][0], V[q[3]][1]); ctx.lineTo(V[q[4]][0], V[q[4]][1]); ctx.closePath();
+      const col = rgb(cmap(st, q[6]), q[5] * 1.15);
+      ctx.fillStyle = col; ctx.fill();
+      ctx.strokeStyle = mesh ? theme.bg : col; ctx.stroke();
+    }
+  } else if (shape.kind === "line") {
+    ctx.lineWidth = 1.2 * d;
+    for (let i = 0; i < V.length - 1; i++) {
+      ctx.strokeStyle = rgb(cmap(st, shape.c[i]), 1); ctx.beginPath();
+      ctx.moveTo(V[i][0], V[i][1]); ctx.lineTo(V[i+1][0], V[i+1][1]); ctx.stroke();
+    }
+  } else {
+    const order = V.map((v, i) => i).sort((a, b) => V[b][2] - V[a][2]);
+    for (const i of order) { ctx.fillStyle = rgb(cmap(st, shape.c[i]), 1);
+      if (shape.s) { ctx.beginPath(); ctx.arc(V[i][0], V[i][1], shape.s[i] * d, 0, TAU); ctx.fill(); }
+      else ctx.fillRect(V[i][0], V[i][1], 1.6*d, 1.6*d); }
+  }
+  if (shape.LQ && shape.LQ.length) {   // text labels for flow-chart nodes and graph vertices (v23)
+    const LV = project(shape.LQ.map(l => l.q));
+    ctx.font = `bold ${11*d}px system-ui`; ctx.textAlign = "center"; ctx.fillStyle = theme.fg;
+    LV.forEach((p, i) => { ctx.fillText(shape.LQ[i].t, p[0], p[1] - 10*d); });
+    ctx.textAlign = "start";
+  }
+  if (axesOn) {   // direction arrows only: the shape is normalised to a unit sphere, so they carry no scale
+    const A = project([[-1,-1,-1],[1,-1,-1],[-1,1,-1],[-1,-1,1]]);
+    ctx.lineWidth = 1.5 * d; ctx.strokeStyle = theme.fg; ctx.fillStyle = theme.fg; ctx.globalAlpha = .6; ctx.font = `${12*d}px system-ui`;
+    ["x", "y", "z"].forEach((l, i) => { const e = A[i + 1]; ctx.beginPath(); ctx.moveTo(A[0][0], A[0][1]); ctx.lineTo(e[0], e[1]); ctx.stroke();
+      ctx.fillText(l, e[0] + 4*d, e[1] - 4*d); });
+    ctx.globalAlpha = 1;
+  }
+  ctx.fillStyle = theme.fg; ctx.font = `bold ${13*d}px system-ui`; ctx.fillText($("shape").value, 12*d, 22*d);
+}
+function frame() { if (spin) { yaw += 0.008 * parseFloat($("speed").value); dirty = true; } if (dirty) { draw(); dirty = false; } requestAnimationFrame(frame); }
+
+// ---- UI ----------------------------------------------------------------
+const $ = id => document.getElementById(id);
+function applyTheme(name) {
+  theme = THEMES[name]; $("theme").value = name; if (typeof saveHash === "function") saveHash(); const r = document.documentElement.style;
+  r.setProperty("--bg", theme.bg); r.setProperty("--fg", theme.fg); r.setProperty("--accent", theme.accent);
+  r.setProperty("--panel", `color-mix(in srgb, ${theme.bg} 85%, ${theme.fg})`); dirty = true;
+  if (typeof csvData !== "undefined") renderLegend();
+}
+function setShape(name) { shape = fit(SHAPES[name]()); dirty = true; $("shape").value = name; if (typeof saveHash === "function") saveHash(); if (typeof renderLegend === "function" && typeof csvData !== "undefined") renderLegend(); }
+Object.keys(SHAPES).forEach(n => $("shape").add(new Option(n, n)));
+Object.keys(THEMES).forEach(n => $("theme").add(new Option(n, n)));
+$("shape").onchange = e => setShape(e.target.value);
+$("theme").onchange = e => applyTheme(e.target.value);
+$("spin").onclick = e => { spin = !spin; e.target.setAttribute("aria-pressed", spin); };
+$("mesh").onclick = e => { mesh = !mesh; e.target.setAttribute("aria-pressed", mesh); dirty = true; };
+$("reset").onclick = () => { yaw = -0.8; pitch = 0.5; zoom = 1; dirty = true; };
+
+// ---- save PNG + load your own CSV (label,value per line) -----------------
+let axesOn = true;
+const header = document.querySelector("header");
+function toggleMenu(force) { const c = force === undefined ? !header.classList.contains("collapsed") : force;
+  header.classList.toggle("collapsed", c); $("caret").textContent = c ? "▸ menu" : "▾"; resize(); }
+$("menu").onclick = () => toggleMenu();
+$("menu").onkeydown = e => { if (e.key === "Enter") toggleMenu(); };
+if (window.innerWidth < 600) toggleMenu(true);   // phones: start with the full-screen chart, tap the title for controls
+function saveHash() {   // shareable / bookmarkable state: #s=<shape>&t=<theme>
+  try { const o = {s: $("shape").value, t: $("theme").value}; if (o.s === "Your flow" && lastFlow) o.f = lastFlow; history.replaceState(null, "", "#" + new URLSearchParams(o)); } catch (e) { /* file:// restrictions */ }
+}
+$("axes").onclick = e => { axesOn = !axesOn; e.target.setAttribute("aria-pressed", axesOn); dirty = true; };
+$("full").onclick = () => { const el = document.documentElement; (el.requestFullscreen || (() => {})).call(el); };
+window.addEventListener("keydown", e => {
+  if (/^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName) || e.ctrlKey || e.metaKey) return;
+  const step = (sel, d) => { const o = $(sel).options; $(sel).selectedIndex = (($(sel).selectedIndex + d) % o.length + o.length) % o.length; $(sel).onchange({target: $(sel)}); };
+  const k = e.key.toLowerCase();
+  if (k === " ") { $("spin").click(); } else if (k === "r") { $("reset").click(); } else if (k === "a") { $("axes").click(); }
+  else if (k === "m") { $("mesh").click(); } else if (k === "f") { $("full").click(); } else if (k === "t") { step("theme", 1); }
+  else if (k === "n") { step("shape", 1); } else if (k === "p") { step("shape", -1); }
+  else if (k === "arrowleft") { yaw -= .1; } else if (k === "arrowright") { yaw += .1; }
+  else if (k === "arrowup") { pitch = Math.min(1.55, pitch + .1); } else if (k === "arrowdown") { pitch = Math.max(-1.55, pitch - .1); }
+  else return;
+  e.preventDefault(); dirty = true;
+});
+let csvData = null;
+function renderLegend() {
+  const el = $("legend"); el.textContent = "";
+  const on = csvData && $("shape").value.startsWith("Your CSV");
+  el.style.display = on ? "block" : "none"; if (!on) return;
+  const n = csvData.labels.length, tot = csvData.vals.reduce((a, b) => a + b);
+  csvData.labels.forEach((l, k) => { const row = document.createElement("div"), sw = document.createElement("i");
+    sw.style.background = rgb(cmap(theme.stops, k / Math.max(n - 1, 1)), 1);
+    row.append(sw, document.createTextNode(`${l}: ${csvData.vals[k]} (${(csvData.vals[k] / tot * 100).toFixed(1)}%)`)); el.append(row); });
+}
+$("png").onclick = () => { draw(); canvas.toBlob(b => { const a = document.createElement("a");
+  a.href = URL.createObjectURL(b); a.download = "chart-" + $("shape").value.replace(/[^a-z0-9]+/gi, "-") + ".png"; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000); }); };
+$("csv").onchange = async e => {
+  const file = e.target.files[0]; if (!file) return;
+  const rows = (await file.text()).split(/\r?\n/).map(l => l.split(/[,;\t]/)).map(c => c.map(x => x.trim()))
+    .filter(c => c.length >= 2 && isFinite(parseFloat(c[c.length - 1])) && parseFloat(c[c.length - 1]) > 0).slice(0, 60);
+  if (!rows.length) { alert("CSV needs lines like: label,value (positive numbers)"); return; }
+  const vals = rows.map(c => parseFloat(c[c.length - 1])), labels = rows.map(c => c.length > 2 ? c.slice(0, -1).join(" ") : c[0] || "#"), mx = Math.max(...vals);
+  const barName = "Your CSV: bars", pieName = "Your CSV: pie", donutName = "Your CSV: donut";
+  SHAPES[barName] = () => poly((v, f) => vals.forEach((x, i) => box(v, f, i, 0, 0, .8, .8, x / mx * 4, i / Math.max(vals.length - 1, 1))));
+  SHAPES[pieName] = usagePie(vals, 0); SHAPES[donutName] = usagePie(vals, .5);
+  [barName, pieName, donutName].forEach(n => { if (![...$("shape").options].some(o => o.value === n)) $("shape").add(new Option(n, n)); });
+  csvData = {labels, vals}; $("shape").value = pieName; setShape(pieName);
+};
+
+// ---- your own 3D flow chart from text: "Data > Model > Loss; Loss > Model" (v26) -------------
+let lastFlow = "";
+$("flowtxt").onclick = () => {
+  const txt = prompt("Write your flow, steps joined by > ; separate chains with ; or new lines.\nExample: Data > Tokenize > Model > Loss; Loss > Model", lastFlow || "Data > Tokenize > Model > Loss > Update; Update > Model");
+  if (txt) buildFlow(txt);
+};
+function buildFlow(txt) {
+  txt = txt.slice(0, 600);
+  const names = [], idx = n => { let i = names.indexOf(n); if (i < 0) { names.push(n); i = names.length - 1; } return i; }, E = [];
+  txt.split(/[;\n]/).forEach(ch => { const st = ch.split(/-+>|→|>/).map(x => x.trim()).filter(Boolean).slice(0, 20);
+    for (let k = 0; k + 1 < st.length; k++) E.push([idx(st[k]), idx(st[k + 1])]); });
+  if (!E.length || names.length > 40) { alert("Need at least one 'A > B' link (max 40 steps)."); return false; }
+  const lvl = names.map(() => -1); lvl[E[0][0]] = 0;
+  for (let pass = 0; pass < names.length; pass++) E.forEach(([a, b]) => { if (lvl[a] >= 0 && lvl[b] < 0) lvl[b] = lvl[a] + 1; });
+  names.forEach((_, i) => { if (lvl[i] < 0) lvl[i] = 0; });
+  const tot = {}, seen = {}; lvl.forEach(l => { tot[l] = (tot[l] || 0) + 1; });
+  const nodes = names.map((_, i) => { const l = lvl[i], k = seen[l] = (seen[l] || 0), n = tot[l]; seen[l]++;
+    return [l * 1.5, (k - (n - 1) / 2) * 1.2, (k % 2) * .3, i / Math.max(names.length - 1, 1)]; });
+  const edges = E.map(([a, b]) => lvl[b] <= lvl[a] ? [a, b, 1] : [a, b]);
+  const name = "Your flow"; SHAPES[name] = flow(nodes, edges, names); lastFlow = txt;
+  if (![...$("shape").options].some(o => o.value === name)) $("shape").add(new Option(name, name));
+  setShape(name); return true;
+}
+
+let drag = null; const pointers = new Map(); let pinch = 0;
+canvas.addEventListener("pointerdown", e => { canvas.setPointerCapture(e.pointerId); pointers.set(e.pointerId, e); drag = {x:e.clientX, y:e.clientY}; });
+canvas.addEventListener("pointermove", e => {
+  if (!pointers.has(e.pointerId)) return; pointers.set(e.pointerId, e);
+  if (pointers.size === 2) { const [a, b] = [...pointers.values()], dd = Math.hypot(a.clientX-b.clientX, a.clientY-b.clientY);
+    if (pinch) zoom = Math.min(4, Math.max(.3, zoom * dd / pinch)); pinch = dd; dirty = true; return; }
+  if (drag) { yaw += (e.clientX - drag.x) * 0.01; pitch = Math.max(-1.55, Math.min(1.55, pitch + (e.clientY - drag.y) * 0.01)); drag = {x:e.clientX, y:e.clientY}; dirty = true; }
+});
+const up = e => { pointers.delete(e.pointerId); pinch = 0; drag = pointers.size ? drag : null; };
+canvas.addEventListener("pointerup", up); canvas.addEventListener("pointercancel", up);
+canvas.addEventListener("wheel", e => { e.preventDefault(); zoom = Math.min(4, Math.max(.3, zoom * Math.exp(-e.deltaY * 0.001))); dirty = true; }, {passive:false});
+window.addEventListener("resize", resize);
+
+window.addEventListener("hashchange", () => {   // pasted link / back button
+  const q = new URLSearchParams(location.hash.slice(1));
+  if (THEMES[q.get("t")] && q.get("t") !== $("theme").value) applyTheme(q.get("t"));
+  if (q.get("f") && q.get("f") !== lastFlow) buildFlow(q.get("f"));
+  else if (SHAPES[q.get("s")] && q.get("s") !== $("shape").value) setShape(q.get("s"));
+});
+const hp = new URLSearchParams(location.hash.slice(1));
+resize(); applyTheme(THEMES[hp.get("t")] ? hp.get("t") : "Neon Noir");
+if (!(hp.get("f") && buildFlow(hp.get("f")))) setShape(SHAPES[hp.get("s")] ? hp.get("s") : "Ripple surface");
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

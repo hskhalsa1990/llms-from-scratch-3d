@@ -1,0 +1,4 @@
+numpy >= 1.26
+matplotlib >= 3.7.1
+pillow >= 10.0
+# optional: tensorflow >= 2.18  (only for generate_tf_params_pie.py, real Keras layer counts)

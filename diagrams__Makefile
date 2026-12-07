@@ -1,0 +1,25 @@
+.PHONY: install check test lint render flowcharts docker clean
+
+install:
+	pip install -r requirements.txt pytest ruff
+
+check:
+	python viz.py check -j 4
+
+test:
+	python -m pytest tests -q
+
+lint:
+	ruff check .
+
+render:
+	python viz.py render -j 4
+
+flowcharts:
+	python viz.py render -g flowcharts -g graphs -j 4
+
+docker:
+	docker build -t viz3d .
+
+clean:
+	rm -rf __pycache__ tests/__pycache__ .pytest_cache .ruff_cache
