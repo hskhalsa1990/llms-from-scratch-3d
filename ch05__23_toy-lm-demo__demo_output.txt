@@ -1,0 +1,20 @@
+vocab size: 29
+
+== Sampling strategies ==
+           greedy: the the the the the the the the the the the the the the the the 
+  temperature 0.8: the t d byk tre tathe the pra ontheratodiode s t iche. f, s. ten
+          top-k 5: the t bl tratre t thg. pl pra mpsctodiodiran s t f. pr b lansckq
+        top-p 0.9: the t d bylatok tarerathe ome mpsctodiodiran ple f. ok f laiomen
+        min-p 0.1: the t d by ftre tathe the ome mpsctratodiran ple ficke fimokscke
+ rep. penalty 1.5: the qdafiowerokby the the pra mpsatodin toge tck l an, j. then t
+
+== Speculative decoding (unigram draft, bigram target) ==
+k=1: acceptance rate 0.33 | the n th,tok tschexthe ta me ldaivexthentocts ts five azqyk t s,
+k=2: acceptance rate 0.24 | the nby tr qdentoksckjat grain moxtrevivivick safromown foctrog,
+k=4: acceptance rate 0.19 | the tct octhe. at arate nemorex wngelando sche ttion sl. t. l. t
+k=8: acceptance rate 0.12 | the tr t ome tam s brguhe oxtode bume pr larodorazhpagenel oc. d
+
+== Weight quantization of the bigram logits ==
+fp64 perplexity: 6.2305
+int8 perplexity: 6.2319
+int4 perplexity: 6.3961
